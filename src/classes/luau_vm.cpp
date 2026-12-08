@@ -254,19 +254,24 @@ void LuauVM::limpar_estado_ativa() {
 // loop, call/ret, gc). Cada disparo consome 1 unidade do orçamento; sem isso,
 // um "while true do end" no script do jogador travaria o motor.
 
+// O vigia remove o callback no estouro (para nao disparar de novo durante o
+// unwind do erro); por isso ele e reinstalado a cada (re)definicao do orcamento.
+void LuauVM::install_watchdog() {
+    interrupt_installed = true;
+    lua_Callbacks *cb = lua_callbacks(L);
+    cb->userdata = this;
+    cb->interrupt = &LuauVM::watchdog_interrupt;
+}
+
 void LuauVM::set_instruction_budget(int64_t budget) {
     instruction_budget = budget;
     instructions_left = budget;
-    if (!interrupt_installed) {
-        interrupt_installed = true;
-        lua_Callbacks *cb = lua_callbacks(L);
-        cb->userdata = this;
-        cb->interrupt = &LuauVM::watchdog_interrupt;
-    }
+    install_watchdog();
 }
 
 void LuauVM::reset_instruction_budget() {
     instructions_left = instruction_budget;
+    install_watchdog();
 }
 
 int64_t LuauVM::get_instructions_left() {
