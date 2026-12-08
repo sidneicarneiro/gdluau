@@ -19,8 +19,17 @@ class LuauVM : public Node {
     GDCLASS(LuauVM, Node)
 
 private:
-    lua_State* L;
+    lua_State* L_principal;            // estado principal da VM
+    lua_State* estado_ativa = nullptr; // corrotina em execução durante callbacks
     void create_metatables();
+
+    int64_t instruction_budget = 0;
+    int64_t instructions_left = 0;
+    bool interrupt_installed = false;
+
+    // Durante callbacks vindos de corrotinas, os métodos operam na pilha
+    // da corrotina (o trampolim em utils.cpp registra o estado ativo).
+    inline lua_State *get_L() { return estado_ativa != nullptr ? estado_ativa : L_principal; }
 
 protected:
     static void _bind_methods();
@@ -39,6 +48,18 @@ public:
     void open_all_libraries();
 
     int64_t get_memory_usage_bytes();
+
+    // Watchdog ColonyLUA: orçamento de instruções por execução (safepoints).
+    void set_instruction_budget(int64_t budget);
+    void reset_instruction_budget();
+    int64_t get_instructions_left();
+    // Estado ativo (corrotina) durante callbacks do trampolim.
+    void definir_estado_ativa(lua_State *s);
+    void limpar_estado_ativa();
+    // Linha em execução no chunk do jogador (para realce na UI).
+    int64_t current_call_line(const String &chunkname);
+
+    static void watchdog_interrupt(lua_State *LL, int gc);
 
 
     // Bindings

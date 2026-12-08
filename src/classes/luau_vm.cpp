@@ -1,29 +1,32 @@
 #include <classes/luau_vm.h>
 
 #include <cstdlib>
+#include <cstring>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/variant.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <utils.h>
 
+// ColonyLUA: dentro dos métodos da classe, o estado usado é o ATIVO
+// (corrotina em execução) — ver trampoline em utils.cpp.
+#define L get_L()
 
-
-void lua_setnode(lua_State* L, godot::LuauVM* node) {
-    lua_pushstring(L, GDLUAU_REGISTRY_NODE_KEY);
-    lua_pushlightuserdata(L, node);
-    lua_settable(L, LUA_REGISTRYINDEX);
+void lua_setnode(lua_State* estado, godot::LuauVM* node) {
+    lua_pushstring(estado, GDLUAU_REGISTRY_NODE_KEY);
+    lua_pushlightuserdata(estado, node);
+    lua_settable(estado, LUA_REGISTRYINDEX);
 }
 
-godot::LuauVM* lua_getnode(lua_State* L) {
-    lua_pushstring(L, GDLUAU_REGISTRY_NODE_KEY);
-    lua_gettable(L, LUA_REGISTRYINDEX);
-    if (!lua_islightuserdata(L, -1)) {
-        lua_pop(L, 1);
+godot::LuauVM* lua_getnode(lua_State* estado) {
+    lua_pushstring(estado, GDLUAU_REGISTRY_NODE_KEY);
+    lua_gettable(estado, LUA_REGISTRYINDEX);
+    if (!lua_islightuserdata(estado, -1)) {
+        lua_pop(estado, 1);
         return nullptr;
     }
-    void *userdata = lua_tolightuserdata(L, -1);
-    lua_pop(L, 1);
+    void *userdata = lua_tolightuserdata(estado, -1);
+    lua_pop(estado, 1);
     return reinterpret_cast<godot::LuauVM*>(userdata);
 }
 
@@ -67,13 +70,13 @@ static lua_CompileOptions luau_vm_compile_options = {
 };
 
 LuauVM::LuauVM() {
-    L = lua_newstate(lua_alloc, nullptr);
-    lua_setnode(L, this);
+    L_principal = lua_newstate(lua_alloc, nullptr);
+    lua_setnode(L_principal, this);
     create_metatables();
 }
 
 LuauVM::~LuauVM() {
-    lua_close(L);
+    lua_close(L_principal);
 }
 
 void LuauVM::_bind_methods() {
@@ -83,21 +86,26 @@ void LuauVM::_bind_methods() {
     ClassDB::bind_method(D_METHOD("open_libraries", "libraries"), &LuauVM::open_libraries);
     ClassDB::bind_method(D_METHOD("open_all_libraries"), &LuauVM::open_all_libraries);
 
+    ClassDB::bind_method(D_METHOD("set_instruction_budget", "budget"), &LuauVM::set_instruction_budget);
+    ClassDB::bind_method(D_METHOD("reset_instruction_budget"), &LuauVM::reset_instruction_budget);
+    ClassDB::bind_method(D_METHOD("get_instructions_left"), &LuauVM::get_instructions_left);
+    ClassDB::bind_method(D_METHOD("current_call_line", "chunkname"), &LuauVM::current_call_line);
+
     _bind_passthrough_methods();
 
     ADD_SIGNAL(MethodInfo("stdout", PropertyInfo(Variant::STRING, "message")));
 }
 
-int metatable_object__eq(lua_State *L) {
-    Variant var1 = lua_togdobject(L, 1);
-    Variant var2 = lua_togdobject(L, 2);
+int metatable_object__eq(lua_State *estado) {
+    Variant var1 = lua_togdobject(estado, 1);
+    Variant var2 = lua_togdobject(estado, 2);
     if (var1.get_type() != Variant::Type::OBJECT && var2.get_type() != Variant::Type::OBJECT) {
-        ::lua_pushboolean(L, ::lua_equal(L, 1, 2));
+        ::lua_pushboolean(estado, ::lua_equal(estado, 1, 2));
         return 1;
     }
     godot::Object *object1 = var1.operator godot::Object *();
     godot::Object *object2 = var2.operator godot::Object *();
-    ::lua_pushboolean(L, object1->get_instance_id() == object2->get_instance_id());
+    ::lua_pushboolean(estado, object1->get_instance_id() == object2->get_instance_id());
     return 1;
 }
 
@@ -117,27 +125,36 @@ void LuauVM::create_metatables() {
 
 
 
-static int godot_print(lua_State* L) {
-    LuauVM *node = lua_getnode(L);
+static int godot_print(lua_State* estado) {
+    LuauVM *node = lua_getnode(estado);
+    node->definir_estado_ativa(estado);
     int nargs = node->lua_gettop();
 
     String s = String();
     for (int i = 1; i <= nargs; i++) {
         String ss;
-        if (node->lua_isnumber(i) || node->lua_isstring(i))
-            ss = (node->lua_tostring)(i);
-        else {
+        if (node->lua_isnumber(i) || node->lua_isstring(i)) {
+            // Lua->Godot: os bytes da string Lua sao UTF-8 (fonte compilada
+            // via .utf8()); decodifica explicitamente — String(const char*)
+            // trataria cada byte como um codepoint Latin-1 (mojibake).
+            size_t len = 0;
+            const char *bytes = ::lua_tolstring(estado, i, &len);
+            ss = String::utf8(bytes, (int64_t)len);
+        } else {
             (node->lua_getglobal)("tostring"); // Push global "tostring"
             node->lua_pushvalue(i); // Push argument
 
             int err = node->lua_pcall(1, 1, 0); // Call tostring
 
             if (err != LUA_OK) {
-                lua_error(L);
+                node->limpar_estado_ativa();
+                lua_error(estado);
                 return 0;
             }
 
-            ss = (node->lua_tostring)(-1);
+            size_t len = 0;
+            const char *bytes = ::lua_tolstring(estado, -1, &len);
+            ss = String::utf8(bytes, (int64_t)len);
             (node->lua_pop)(1); // Pop tostring'ed argument
         }
 
@@ -146,35 +163,36 @@ static int godot_print(lua_State* L) {
     }
 
     node->emit_signal("stdout", s);
+    node->limpar_estado_ativa();
     return 0;
 }
 
 
-int lua_loadstring(lua_State* L)
+int lua_loadstring(lua_State* estado)
 {
     size_t l = 0;
-    const char* s = luaL_checklstring(L, 1, &l);
-    const char* chunkname = luaL_optstring(L, 2, s);
+    const char* s = luaL_checklstring(estado, 1, &l);
+    const char* chunkname = luaL_optstring(estado, 2, s);
 
-    lua_setsafeenv(L, LUA_ENVIRONINDEX, false);
+    lua_setsafeenv(estado, LUA_ENVIRONINDEX, false);
 
     size_t bytecode_size = 0;
     char *bytecode = luau_compile(s, l, &luau_vm_compile_options, &bytecode_size);
-    if (luau_load(L, chunkname, bytecode, bytecode_size, 0) == 0)
+    if (luau_load(estado, chunkname, bytecode, bytecode_size, 0) == 0)
         return 1;
 
-    lua_pushnil(L);
-    lua_insert(L, -2); // put before error message
+    lua_pushnil(estado);
+    lua_insert(estado, -2); // put before error message
     return 2;          // return nil plus error message
 }
 
 
-int luaopen_base_luau(lua_State *L) {
-    int nret = luaopen_base(L);
-    ::lua_pushcfunction(L, godot_print, "print");
-    ::lua_rawsetfield(L, LUA_GLOBALSINDEX, "print");
-    ::lua_pushcfunction(L, lua_loadstring, "loadstring");
-    ::lua_rawsetfield(L, LUA_GLOBALSINDEX, "loadstring");
+int luaopen_base_luau(lua_State *estado) {
+    int nret = luaopen_base(estado);
+    ::lua_pushcfunction(estado, godot_print, "print");
+    ::lua_rawsetfield(estado, LUA_GLOBALSINDEX, "print");
+    ::lua_pushcfunction(estado, lua_loadstring, "loadstring");
+    ::lua_rawsetfield(estado, LUA_GLOBALSINDEX, "loadstring");
     return nret;
 }
 
@@ -223,16 +241,78 @@ int64_t LuauVM::get_memory_usage_bytes() {
     return lua_gc(LUA_GCCOUNTB, 0) + 1024 * lua_gc(LUA_GCCOUNT, 0);
 }
 
+void LuauVM::definir_estado_ativa(lua_State *s) {
+    estado_ativa = s;
+}
+
+void LuauVM::limpar_estado_ativa() {
+    estado_ativa = nullptr;
+}
+
+// --- Watchdog ColonyLUA -----------------------------------------------------
+// Instala um callback de interrupção nos safepoints do Luau (back edge de
+// loop, call/ret, gc). Cada disparo consome 1 unidade do orçamento; sem isso,
+// um "while true do end" no script do jogador travaria o motor.
+
+void LuauVM::set_instruction_budget(int64_t budget) {
+    instruction_budget = budget;
+    instructions_left = budget;
+    if (!interrupt_installed) {
+        interrupt_installed = true;
+        lua_Callbacks *cb = lua_callbacks(L);
+        cb->userdata = this;
+        cb->interrupt = &LuauVM::watchdog_interrupt;
+    }
+}
+
+void LuauVM::reset_instruction_budget() {
+    instructions_left = instruction_budget;
+}
+
+int64_t LuauVM::get_instructions_left() {
+    return instructions_left;
+}
+
+void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
+    if (gc >= 0)
+        return; // passo do coletor de lixo, não é safepoint de código
+    LuauVM *vm = lua_getnode(LL);
+    if (vm == nullptr)
+        return;
+    vm->instructions_left -= 1;
+    if (vm->instructions_left >= 0)
+        return;
+    // Orçamento estourado: aborta como o REPL do Luau faz no Ctrl-C.
+    lua_callbacks(LL)->interrupt = nullptr;
+    lua_rawcheckstack(LL, 1); // reserva espaço para a string de erro
+    luaL_error(LL, "orcamento de instrucoes estourado (loop sem acao?)");
+}
+
+// Linha em execução no chunk do jogador (source == chunkname), para o
+// realce da linha na janela de script. Procura do topo da pilha para baixo.
+int64_t LuauVM::current_call_line(const String &chunkname) {
+    lua_Debug ar;
+    const char *alvo = chunkname.utf8().get_data();
+    for (int lvl = 1; lvl <= 20; lvl++) {
+        memset(&ar, 0, sizeof(ar));
+        if (lua_getinfo(L, lvl, "sl", &ar) == 0)
+            break;
+        if (ar.currentline > 0 && ar.source != nullptr && strcmp(ar.source, alvo) == 0)
+            return ar.currentline;
+    }
+    return -1;
+}
+
 
 int LuauVM::load_string(const String &code, const String &chunkname) {
-    auto utf8 = code.ascii();
+    auto utf8 = code.utf8();
     auto source = utf8.get_data();
     size_t bytecode_size = 0;
     char *bytecode = luau_compile(source, strlen(source), &luau_vm_compile_options, &bytecode_size);
     if (bytecode == nullptr)
         return -1;
     
-    int status = luau_load(L, chunkname.ascii().get_data(), bytecode, bytecode_size, 0);
+    int status = luau_load(L, chunkname.utf8().get_data(), bytecode, bytecode_size, 0);
     std::free(bytecode);
     return status;
 }

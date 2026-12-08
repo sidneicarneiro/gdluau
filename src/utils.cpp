@@ -13,7 +13,7 @@ void lua_pushvariant(lua_State *L, const godot::Variant &var) {
             lua_pushnil(L);
             break;
         case godot::Variant::Type::STRING:
-            lua_pushstring(L, (var.operator godot::String()).ascii().get_data());
+            lua_pushstring(L, (var.operator godot::String()).utf8().get_data());
             break;
         case godot::Variant::Type::INT:
             lua_pushinteger(L, var.operator int32_t());
@@ -227,11 +227,23 @@ int lua_pushcallable_method(lua_State *L) {
     }
 
     godot::Array args;
+    godot::LuauVM *node = lua_getnode(L);
     if (p_callable->get_argument_count() - p_callable->get_bound_arguments_count() > 0) {
-        args.push_back(lua_getnode(L));
+        args.push_back(node);
     }
 
+    // ColonyLUA: repassa os argumentos da chamada Lua ao callable GDScript
+    // (no trampolim original eles eram descartados — só o node chegava).
+    int nargs_lua = lua_gettop(L);
+    for (int i = 1; i <= nargs_lua; i++) {
+        args.push_back(lua_tovariant(L, i));
+    }
+
+    // ColonyLUA: chamadas vindas de corrotinas chegam com o estado DELAS;
+    // os métodos do LuauVM passam a operar nesse estado ativo até o fim.
+    node->definir_estado_ativa(L);
     auto nresults = p_callable->callv(args);
+    node->limpar_estado_ativa();
     if (nresults.get_type() != godot::Variant::Type::INT) {
         godot::UtilityFunctions::push_error("[GDLUAU] Invalid callable ", p_callable->get_method(), " return type (should be int, got ", godot::Variant::get_type_name(nresults.get_type()), ")");
         luaL_error(L, "invalid callable called");

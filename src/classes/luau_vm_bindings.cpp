@@ -5,6 +5,8 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 #include "luau_vm.h"
 
+// ColonyLUA: os métodos operam no estado ATIVO (corrotina em execução).
+#define L get_L()
 
 using namespace godot;
 
