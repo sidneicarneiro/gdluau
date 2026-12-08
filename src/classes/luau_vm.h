@@ -26,6 +26,7 @@ private:
     int64_t instruction_budget = 0;
     int64_t instructions_left = 0;
     bool interrupt_installed = false;
+    void install_watchdog();
 
     // Durante callbacks vindos de corrotinas, os métodos operam na pilha
     // da corrotina (o trampolim em utils.cpp registra o estado ativo).
