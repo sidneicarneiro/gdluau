@@ -296,7 +296,10 @@ void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
 // realce da linha na janela de script. Procura do topo da pilha para baixo.
 int64_t LuauVM::current_call_line(const String &chunkname) {
     lua_Debug ar;
-    const char *alvo = chunkname.utf8().get_data();
+    // Mantém o CharString vivo durante o laço (o temporário de utf8()
+    // morreria no fim da instrução e deixaria o ponteiro solto).
+    const CharString alvo_utf8 = chunkname.utf8();
+    const char *alvo = alvo_utf8.get_data();
     for (int lvl = 1; lvl <= 20; lvl++) {
         memset(&ar, 0, sizeof(ar));
         if (lua_getinfo(L, lvl, "sl", &ar) == 0)
