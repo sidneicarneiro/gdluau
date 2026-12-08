@@ -257,7 +257,6 @@ void LuauVM::limpar_estado_ativa() {
 // O vigia remove o callback no estouro (para nao disparar de novo durante o
 // unwind do erro); por isso ele e reinstalado a cada (re)definicao do orcamento.
 void LuauVM::install_watchdog() {
-    interrupt_installed = true;
     lua_Callbacks *cb = lua_callbacks(L);
     cb->userdata = this;
     cb->interrupt = &LuauVM::watchdog_interrupt;
@@ -297,7 +296,10 @@ void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
 // realce da linha na janela de script. Procura do topo da pilha para baixo.
 int64_t LuauVM::current_call_line(const String &chunkname) {
     lua_Debug ar;
-    const char *alvo = chunkname.utf8().get_data();
+    // Mantém o CharString vivo durante o laço (o temporário de utf8()
+    // morreria no fim da instrução e deixaria o ponteiro solto).
+    const CharString alvo_utf8 = chunkname.utf8();
+    const char *alvo = alvo_utf8.get_data();
     for (int lvl = 1; lvl <= 20; lvl++) {
         memset(&ar, 0, sizeof(ar));
         if (lua_getinfo(L, lvl, "sl", &ar) == 0)
