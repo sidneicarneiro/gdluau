@@ -326,7 +326,12 @@ int lua_pushcallable_method(lua_State *L) {
     // ColonyLUA: chamadas vindas de corrotinas chegam com o estado DELAS;
     // os métodos do LuauVM passam a operar nesse estado ativo até o fim.
     node->definir_estado_ativa(L);
+    // ColonyLUA: o teto de heap fica suspenso enquanto o GDScript roda. Um erro
+    // de memoria levantado por um push feito no callback atravessaria frames do
+    // GDScript (C++ sem excecoes) e derrubaria o processo.
+    node->suspend_memory_limit();
     auto nresults = p_callable->callv(args);
+    node->resume_memory_limit();
     node->limpar_estado_ativa();
     if (nresults.get_type() != godot::Variant::Type::INT) {
         godot::UtilityFunctions::push_error("[GDLUAU] Invalid callable ", p_callable->get_method(), " return type (should be int, got ", godot::Variant::get_type_name(nresults.get_type()), ")");
