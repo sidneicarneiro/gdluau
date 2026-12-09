@@ -491,7 +491,13 @@ double (LuauVM::lua_tonumber)(int index) {
 }
 
 String (LuauVM::lua_tostring)(int index) {
-	return String(::lua_tostring(L, index));
+	// ColonyLUA: Lua strings are UTF-8 bytes; decode them as UTF-8 with their
+	// length (String(const char *) read them as Latin-1).
+	size_t len = 0;
+	const char *s = ::lua_tolstring(L, index, &len);
+	if (s == nullptr)
+		return String();
+	return String::utf8(s, (int64_t)len);
 }
 
 #if LUA_VECTOR_SIZE == 4

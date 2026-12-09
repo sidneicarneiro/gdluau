@@ -4,19 +4,85 @@
 #include <classes/luau_vm.h>
 #include <classes/luau_function.h>
 
+#include <cmath>
+#include <vector>
 
 
-void lua_pushvariant(lua_State *L, const godot::Variant &var) {
+
+// ColonyLUA: conversoes Godot <-> Lua seguras para qualquer valor.
+// - Profundidade limitada e ciclos cortados (viram nil): nada recursa sem fim.
+// - lua_checkstack antes de cada nivel: sem escrever alem da pilha Lua.
+// - Nenhuma chamada que possa levantar erro Lua fora de um pcall (luaL_isarray
+//   so usa lua_next a partir de nil ou de chaves que o proprio lua_next deu).
+// - Strings Lua -> Godot sao decodificadas como UTF-8 com o tamanho explicito.
+// - int64 vira numero Lua (double), sem truncar para 32 bits.
+static const size_t GDLUAU_MAX_CONVERSION_DEPTH = 64;
+
+static void pushvariant_at(lua_State *L, const godot::Variant &var, std::vector<godot::Variant> &path);
+
+static bool on_path(const std::vector<godot::Variant> &path, const godot::Variant &container) {
+    for (const godot::Variant &seen : path) {
+        if (godot::UtilityFunctions::is_same(seen, container))
+            return true;
+    }
+    return false;
+}
+
+static void pusharray_at(lua_State *L, const godot::Array &array, std::vector<godot::Variant> &path) {
+    if (path.size() >= GDLUAU_MAX_CONVERSION_DEPTH || on_path(path, array) || !lua_checkstack(L, 3)) {
+        lua_pushnil(L);
+        return;
+    }
+    path.push_back(array);
+    lua_createtable(L, (int)array.size(), 0);
+    for (int64_t i = 0; i < array.size(); i++) {
+        pushvariant_at(L, array[i], path);
+        lua_rawseti(L, -2, (int)(i + 1));
+    }
+    path.pop_back();
+}
+
+static void pushdictionary_at(lua_State *L, const godot::Dictionary &dict, std::vector<godot::Variant> &path) {
+    if (path.size() >= GDLUAU_MAX_CONVERSION_DEPTH || on_path(path, dict) || !lua_checkstack(L, 3)) {
+        lua_pushnil(L);
+        return;
+    }
+    path.push_back(dict);
+    lua_createtable(L, 0, (int)dict.size());
+    godot::Array keys = dict.keys();
+    for (int64_t i = 0; i < keys.size(); i++) {
+        godot::Variant key = keys[i];
+        godot::Variant value = dict[key];
+        pushvariant_at(L, key, path);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1); // chave sem representacao em Lua: entrada omitida
+            continue;
+        }
+        if ((key.get_type() == godot::Variant::STRING || key.get_type() == godot::Variant::STRING_NAME) && value.get_type() == godot::Variant::CALLABLE) {
+            lua_pushcallable(L, value.operator godot::Callable(), key.operator godot::String());
+        } else {
+            pushvariant_at(L, value, path);
+        }
+        lua_rawset(L, -3);
+    }
+    path.pop_back();
+}
+
+static void pushvariant_at(lua_State *L, const godot::Variant &var, std::vector<godot::Variant> &path) {
     switch (var.get_type())
     {
         case godot::Variant::Type::NIL:
             lua_pushnil(L);
             break;
         case godot::Variant::Type::STRING:
-            lua_pushstring(L, (var.operator godot::String()).utf8().get_data());
+        case godot::Variant::Type::STRING_NAME: {
+            godot::CharString utf8 = var.operator godot::String().utf8();
+            lua_pushlstring(L, utf8.get_data(), (size_t)utf8.length());
             break;
+        }
         case godot::Variant::Type::INT:
-            lua_pushinteger(L, var.operator int32_t());
+            // Luau numbers are doubles: lua_pushinteger would cut to 32 bits.
+            lua_pushnumber(L, (double)var.operator int64_t());
             break;
         case godot::Variant::Type::FLOAT:
             lua_pushnumber(L, var.operator double());
@@ -24,14 +90,12 @@ void lua_pushvariant(lua_State *L, const godot::Variant &var) {
         case godot::Variant::Type::BOOL:
             lua_pushboolean(L, var.operator bool());
             break;
-        case godot::Variant::Type::ARRAY: {
-            lua_pusharray(L, var.operator godot::Array());
+        case godot::Variant::Type::ARRAY:
+            pusharray_at(L, var.operator godot::Array(), path);
             break;
-        }
-        case godot::Variant::Type::DICTIONARY: {
-            lua_pushdictionary(L, var.operator godot::Dictionary());
+        case godot::Variant::Type::DICTIONARY:
+            pushdictionary_at(L, var.operator godot::Dictionary(), path);
             break;
-        }
 
         case godot::Variant::Type::VECTOR2: {
             godot::Vector2 v = var.operator godot::Vector2();
@@ -65,7 +129,10 @@ void lua_pushvariant(lua_State *L, const godot::Variant &var) {
 
         case godot::Variant::Type::OBJECT: {
             godot::Object *o = var.operator godot::Object *();
-            lua_pushgdobject(L, o);
+            if (o == nullptr)
+                lua_pushnil(L);
+            else
+                lua_pushgdobject(L, o);
             break;
         }
 
@@ -76,52 +143,73 @@ void lua_pushvariant(lua_State *L, const godot::Variant &var) {
     }
 }
 
+void lua_pushvariant(lua_State *L, const godot::Variant &var) {
+    std::vector<godot::Variant> path;
+    pushvariant_at(L, var, path);
+}
+
 void lua_pusharray(lua_State *L, const godot::Array &array) {
-    lua_createtable(L, array.size(), 0);
-
-    for (int i = 0; i < array.size(); i++) {
-        godot::Variant value = array[i];
-
-        lua_pushinteger(L, i + 1);
-        lua_pushvariant(L, value);
-        lua_rawset(L, -3);
-    }
+    std::vector<godot::Variant> path;
+    pusharray_at(L, array, path);
 }
 
 void lua_pushdictionary(lua_State *L, const godot::Dictionary &dict) {
-    lua_createtable(L, 0, dict.size());
-
-    auto keys = dict.keys();
-    for(int i = 0; i < dict.size(); i++) {
-        godot::Variant key = keys[i];
-        godot::Variant value = dict[key];
-        
-        lua_pushvariant(L, key);
-        if ((key.get_type() == godot::Variant::STRING || key.get_type() == godot::Variant::STRING_NAME) && value.get_type() == godot::Variant::CALLABLE) {
-            lua_pushcallable(L, value.operator godot::Callable(), key.operator godot::String());
-        } else {
-            lua_pushvariant(L, value);
-        }
-        lua_rawset(L, -3);
-    }
+    std::vector<godot::Variant> path;
+    pushdictionary_at(L, dict, path);
 }
 
 
-godot::Variant lua_tovariant(lua_State *L, int idx) {
-    int type = lua_type(L, idx);
-    
-    switch (type) {
-        case LUA_TNIL: {
+static godot::Variant tovariant_at(lua_State *L, int idx, std::vector<const void *> &path);
+
+// Opens a table level: false (convert to nil) when too deep, cyclic, or out of
+// Lua stack space.
+static bool enter_table(lua_State *L, int idx, std::vector<const void *> &path) {
+    const void *p = lua_topointer(L, idx);
+    if (path.size() >= GDLUAU_MAX_CONVERSION_DEPTH || !lua_checkstack(L, 3))
+        return false;
+    for (const void *seen : path) {
+        if (seen == p)
+            return false;
+    }
+    path.push_back(p);
+    return true;
+}
+
+static godot::Array toarray_at(lua_State *L, int idx, std::vector<const void *> &path) {
+    godot::Array array;
+    size_t length = lua_objlen(L, idx);
+    for (size_t i = 1; i <= length; i++) {
+        lua_rawgeti(L, idx, (int)i);
+        array.push_back(tovariant_at(L, -1, path));
+        lua_pop(L, 1);
+    }
+    return array;
+}
+
+static godot::Dictionary todictionary_at(lua_State *L, int idx, std::vector<const void *> &path) {
+    godot::Dictionary dict;
+    lua_pushnil(L);
+    while (lua_next(L, idx) != 0) {
+        godot::Variant key = tovariant_at(L, -2, path);
+        godot::Variant value = tovariant_at(L, -1, path);
+        if (key.get_type() != godot::Variant::NIL)
+            dict[key] = value;
+        lua_pop(L, 1);
+    }
+    return dict;
+}
+
+static godot::Variant tovariant_at(lua_State *L, int idx, std::vector<const void *> &path) {
+    idx = lua_absindex(L, idx);
+    switch (lua_type(L, idx)) {
+        case LUA_TNIL:
             return godot::Variant();
-        }
 
-        case LUA_TBOOLEAN: {
+        case LUA_TBOOLEAN:
             return (bool)lua_toboolean(L, idx);
-        }
 
-        case LUA_TNUMBER: {
+        case LUA_TNUMBER:
             return lua_tonumber(L, idx);
-        }
 
         case LUA_TVECTOR: {
             const float* vec = lua_tovector(L, idx);
@@ -129,91 +217,84 @@ godot::Variant lua_tovariant(lua_State *L, int idx) {
         }
 
         case LUA_TSTRING: {
-            const char* s = lua_tostring(L, idx);
-            return godot::String(s);
+            size_t len = 0;
+            const char *s = lua_tolstring(L, idx, &len);
+            return godot::String::utf8(s, (int64_t)len);
         }
 
         case LUA_TTABLE: {
+            if (!enter_table(L, idx, path))
+                return godot::Variant();
+            godot::Variant out;
             if (luaL_isarray(L, idx))
-                return lua_toarray(L, idx);
-            return lua_todictionary(L, idx);
+                out = toarray_at(L, idx, path);
+            else
+                out = todictionary_at(L, idx, path);
+            path.pop_back();
+            return out;
         }
 
-        case LUA_TFUNCTION: {
+        case LUA_TFUNCTION:
             return lua_tofunction(L, idx);
-        }
 
         case LUA_TUSERDATA: {
-            if (lua_isgdobject(L, idx)) {
+            if (lua_isgdobject(L, idx))
                 return lua_togdobject(L, idx);
-            }
-
             return godot::Variant();
         }
 
-        default: {
+        default:
             return godot::Variant();
-        }
     }
 }
 
+godot::Variant lua_tovariant(lua_State *L, int idx) {
+    std::vector<const void *> path;
+    return tovariant_at(L, idx, path);
+}
 
 godot::Variant lua_toarray(lua_State *L, int idx) {
     if (!lua_istable(L, idx)) return godot::Variant();
-    size_t length = lua_objlen(L, idx);
-    godot::Array array;
-    for (int i = 1; i <= length; i++) {
-        lua_rawgeti(L, idx, i);
-        array.push_back(lua_tovariant(L, -1));
-        lua_pop(L, 1);
-    }
-    return array;
+    idx = lua_absindex(L, idx);
+    std::vector<const void *> path;
+    if (!enter_table(L, idx, path)) return godot::Array();
+    return toarray_at(L, idx, path);
 }
 
 godot::Variant lua_todictionary(lua_State *L, int idx) {
     if (!lua_istable(L, idx)) return godot::Variant();
-    godot::Dictionary dict;
-    lua_pushvalue(L, idx);
-    lua_pushnil(L);
-    while (lua_next(L, -2) != 0) {
-        godot::Variant key = lua_tovariant(L, -2);
-        godot::Variant value = lua_tovariant(L, -1);
-        dict[key] = value;
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
-    return dict;
+    idx = lua_absindex(L, idx);
+    std::vector<const void *> path;
+    if (!enter_table(L, idx, path)) return godot::Dictionary();
+    return todictionary_at(L, idx, path);
 }
 
 
-// Might be faulty and/or unneeded
+// True when the table at `idx` holds exactly the keys 1..n (n = #t > 0).
+// Only ever calls lua_next from nil or from a key lua_next returned, so it
+// never raises "invalid key to 'next'".
 bool luaL_isarray(lua_State *L, int idx) {
-    lua_pushvalue(L, idx);
+    if (!lua_istable(L, idx)) return false;
+    idx = lua_absindex(L, idx);
+    size_t size = lua_objlen(L, idx);
+    if (size == 0 || !lua_checkstack(L, 2))
+        return false;
+    size_t count = 0;
     lua_pushnil(L);
-    int has_keys = lua_next(L, -2);
-    if (!has_keys) {
-        lua_pop(L, 1);
-        return false;
+    while (lua_next(L, idx) != 0) {
+        bool in_range = false;
+        if (lua_type(L, -2) == LUA_TNUMBER) {
+            double k = lua_tonumber(L, -2);
+            in_range = k >= 1.0 && k <= (double)size && k == std::floor(k);
+        }
+        lua_pop(L, 1); // value
+        count++;
+        if (!in_range || count > size) {
+            lua_pop(L, 1); // key
+            return false;
+        }
     }
-    
-    if (lua_type(L, -2) != LUA_TNUMBER) {
-        lua_pop(L, 3);
-        return false;
-    }
-    
-    lua_pop(L, 2);
-
-    size_t size = lua_objlen(L, -1);
-    lua_pushinteger(L, (int)size);
-    int has_more = lua_next(L, -2);
-
-    if (!has_more) {
-        lua_pop(L, 1);
-        return true;
-    }
-    
-    lua_pop(L, 3);
-    return false;
+    return count == size;
 }
 
 
