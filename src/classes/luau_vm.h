@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <classes/luau_function.h>
+#include <classes/luau_metering.h>
 #include <utils.h>
 
 
@@ -42,6 +43,27 @@ private:
     int memory_limit_suspended = 0;  // > 0: teto suspenso (callbacks GDScript)
     int64_t allocation_cost = 0;     // bytes por unidade do orcamento; 0 = gratis
     int64_t allocation_debt = 0;     // bytes alocados ainda nao cobrados
+
+    // Metering (ColonyLUA): straight-line runs and string work (see
+    // luau_metering.h and luau_patch/gdluau_hooks.h).
+    int64_t instruction_cost = 0;    // instructions per unit between safepoints; 0 = 1 unit each
+    int64_t scan_cost = 0;           // bytes of string work per unit; 0 = free
+    int64_t scan_debt = 0;           // bytes of string work not charged yet
+    gdluau::RunCursor run_cursor;
+    gdluau::PositionRing positions;
+    // positions.count when the budget was first spent by work charged after the
+    // fact at a safepoint (string work drained there), -1 otherwise.
+    int64_t deferred_mark = -1;
+    // Charges `units` the script already spent (allocations, string work).
+    // `at` is the thread doing that work right now, when known: the lines it
+    // is running are recorded when this charge spends the budget. Without it
+    // the position ring says where the work was (deferred_mark).
+    void charge_deferred(int64_t units, lua_State *at);
+    // Moves the pending string work into the budget; true if the budget is
+    // spent. `at` as in charge_deferred.
+    bool drain_scan(lua_State *at);
+    void refresh_scan_allowance();
+    void raise_overflow(lua_State *LL);
 
     // Durante callbacks vindos de corrotinas, os métodos operam na pilha
     // da corrotina (o trampolim em utils.cpp registra o estado ativo).
@@ -75,9 +97,28 @@ public:
     // Linha em execução no chunk do jogador (para realce na UI).
     int64_t current_call_line(const String &chunkname);
     // Linha do chunk em execução no último estouro do orçamento (-1 se nenhum).
+    // When the budget was spent by an allocation or string work (charged after
+    // the fact), the line of the code that did it.
     int64_t get_overflow_line(const String &chunkname);
+    // Line of chunk `chunkname` where the last run was when it stopped (the last
+    // safepoint position in that chunk), or -1. For errors raised without a
+    // message handler, such as "not enough memory".
+    int64_t get_fault_line(const String &chunkname);
 
     static void watchdog_interrupt(lua_State *LL, int gc);
+    static void on_allocate(lua_State *LL, size_t osize, size_t nsize);
+    static void scan_hook(lua_State *LL);
+
+    // A safepoint closing a straight-line run of n instructions costs
+    // ceil(n / instructions_per_unit) units instead of 1, so code with no loop
+    // or call cannot do unbounded work per unit. 0 = every safepoint costs 1.
+    void set_instruction_cost(int64_t instructions_per_unit);
+    int64_t get_instruction_cost();
+    // Each `bytes_per_unit` bytes of string work (ordering strings, parsing a
+    // string as a number) cost 1 unit; once the budget is spent the work is
+    // skipped and the script stops at its next safepoint. 0 = free.
+    void set_scan_cost(int64_t bytes_per_unit);
+    int64_t get_scan_cost();
 
     // Teto de heap: uma alocacao que passaria de `bytes` falha e vira o erro
     // Lua "not enough memory" (nunca um abort). 0 = sem teto.
@@ -87,6 +128,8 @@ public:
     int64_t get_memory_used();
     // Cada `bytes_per_unit` bytes alocados gastam 1 unidade do orcamento de
     // instrucoes (o erro de estouro sai no proximo safepoint). 0 = gratis.
+    // Every allocation counts, at the size Luau asked for (small objects too),
+    // so the charge does not depend on the allocator's pages or the GC.
     void set_allocation_cost(int64_t bytes_per_unit);
     int64_t get_allocation_cost();
     // Suspende/retoma o teto (aninhavel); usado enquanto o GDScript roda.
