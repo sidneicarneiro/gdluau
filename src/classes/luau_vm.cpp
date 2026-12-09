@@ -7,6 +7,7 @@
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/classes/node.hpp>
 #include <utils.h>
+#include <gdluau_hooks.h>
 
 // ColonyLUA: dentro dos métodos da classe, o estado usado é o ATIVO
 // (corrotina em execução) — ver trampoline em utils.cpp.
@@ -82,6 +83,12 @@ static lua_CompileOptions luau_vm_compile_options = {
 LuauVM::LuauVM() {
     L_principal = lua_newstate(lua_alloc, this);
     lua_setnode(L_principal, this);
+    // ColonyLUA: the callbacks reach the VM through cb.userdata (no stack use,
+    // so it is safe inside an allocation); every allocation is charged.
+    lua_Callbacks *cb = lua_callbacks(L_principal);
+    cb->userdata = this;
+    cb->onallocate = &LuauVM::on_allocate;
+    gdluau_scan_hook = &LuauVM::scan_hook;
     create_metatables();
 }
 
@@ -106,6 +113,11 @@ void LuauVM::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_memory_used"), &LuauVM::get_memory_used);
     ClassDB::bind_method(D_METHOD("set_allocation_cost", "bytes_per_unit"), &LuauVM::set_allocation_cost);
     ClassDB::bind_method(D_METHOD("get_allocation_cost"), &LuauVM::get_allocation_cost);
+    ClassDB::bind_method(D_METHOD("set_instruction_cost", "instructions_per_unit"), &LuauVM::set_instruction_cost);
+    ClassDB::bind_method(D_METHOD("get_instruction_cost"), &LuauVM::get_instruction_cost);
+    ClassDB::bind_method(D_METHOD("set_scan_cost", "bytes_per_unit"), &LuauVM::set_scan_cost);
+    ClassDB::bind_method(D_METHOD("get_scan_cost"), &LuauVM::get_scan_cost);
+    ClassDB::bind_method(D_METHOD("get_fault_line", "chunkname"), &LuauVM::get_fault_line);
 
     _bind_passthrough_methods();
 
@@ -284,18 +296,21 @@ void LuauVM::install_watchdog() {
 
 void LuauVM::set_instruction_budget(int64_t budget) {
     instruction_budget = budget;
-    instructions_left = budget;
-    allocation_debt = 0;
-    overflow_trace.clear();
-    overflow_recorded = false;
-    install_watchdog();
+    reset_instruction_budget();
 }
 
 void LuauVM::reset_instruction_budget() {
     instructions_left = instruction_budget;
     allocation_debt = 0;
+    scan_debt = 0;
+    gdluau_scan_pending = 0;
+    gdluau_scan_exhausted = false;
     overflow_trace.clear();
     overflow_recorded = false;
+    deferred_mark = -1;
+    run_cursor = gdluau::RunCursor();
+    positions.clear();
+    refresh_scan_allowance();
     install_watchdog();
 }
 
@@ -306,23 +321,117 @@ int64_t LuauVM::get_instructions_left() {
 void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
     if (gc >= 0)
         return; // passo do coletor de lixo, não é safepoint de código
-    lua_rawcheckstack(LL, 2); // espaço para lua_getnode e a string de erro
-    LuauVM *vm = lua_getnode(LL);
+    LuauVM *vm = static_cast<LuauVM *>(lua_callbacks(LL)->userdata);
     if (vm == nullptr)
         return;
+    lua_rawcheckstack(LL, 2); // espaço para a string de erro
+    // String work since the last safepoint is charged first: when it spent the
+    // budget, the error belongs to the code before this point (deferred_mark).
+    vm->drain_scan(nullptr);
+    // A safepoint closing a long straight-line run costs one unit per
+    // instruction_cost instructions of it.
+    int64_t run = gdluau::advance_run(LL, vm->run_cursor, vm->positions);
+    int64_t cost = 1;
+    if (vm->instruction_cost > 0 && run > vm->instruction_cost)
+        cost = (run + vm->instruction_cost - 1) / vm->instruction_cost;
     if (vm->instructions_left >= 0) {
-        vm->instructions_left -= 1;
-        if (vm->instructions_left >= 0)
+        vm->instructions_left -= cost;
+        if (vm->instructions_left >= 0) {
+            vm->refresh_scan_allowance();
             return;
+        }
     }
-    if (!vm->overflow_recorded) {
-        // Primeiro estouro (por safepoint ou pelo custo de alocacao): guarda
-        // as linhas em execução antes do unwind.
-        vm->overflow_recorded = true;
-        vm->record_overflow_trace(LL);
+    vm->raise_overflow(LL);
+}
+
+void LuauVM::raise_overflow(lua_State *LL) {
+    if (!overflow_recorded) {
+        // Primeiro estouro: guarda as linhas em execução antes do unwind.
+        overflow_recorded = true;
+        positions.frozen = true;
+        record_overflow_trace(LL);
     }
+    gdluau_scan_allowance = 0;
     // Orçamento esgotado: levanta o erro neste e em todo safepoint seguinte.
     luaL_error(LL, "orcamento de instrucoes estourado (loop sem acao?)");
+}
+
+void LuauVM::charge_deferred(int64_t units, lua_State *at) {
+    if (units <= 0)
+        return;
+    bool had_budget = instructions_left >= 0;
+    instructions_left -= units;
+    if (had_budget && instructions_left < 0 && deferred_mark < 0 && !overflow_recorded) {
+        if (at != nullptr) {
+            // The work is happening now: its lines are the ones running. The
+            // error itself is raised at the next safepoint.
+            overflow_recorded = true;
+            positions.frozen = true;
+            record_overflow_trace(at);
+        } else {
+            deferred_mark = positions.count;
+        }
+    }
+    refresh_scan_allowance();
+}
+
+bool LuauVM::drain_scan(lua_State *at) {
+    int64_t pending = gdluau_scan_pending;
+    bool exhausted = gdluau_scan_exhausted;
+    gdluau_scan_pending = 0;
+    gdluau_scan_exhausted = false;
+    if (scan_cost > 0) {
+        scan_debt += pending;
+        charge_deferred(scan_debt / scan_cost, at);
+        scan_debt %= scan_cost;
+        // Work was skipped because the budget could not pay for it: the script
+        // must not go on past this point.
+        if (exhausted && instructions_left >= 0)
+            charge_deferred(instructions_left + 1, at);
+    }
+    return instructions_left < 0;
+}
+
+void LuauVM::refresh_scan_allowance() {
+    if (scan_cost <= 0) {
+        gdluau_scan_allowance = INT64_MAX;
+        return;
+    }
+    if (instructions_left <= 0) {
+        gdluau_scan_allowance = 0;
+        return;
+    }
+    int64_t bytes = instructions_left > INT64_MAX / scan_cost ? INT64_MAX : instructions_left * scan_cost;
+    bytes -= scan_debt + gdluau_scan_pending;
+    gdluau_scan_allowance = bytes > 0 ? bytes : 0;
+}
+
+void LuauVM::scan_hook(lua_State *LL) {
+    LuauVM *vm = static_cast<LuauVM *>(lua_callbacks(LL)->userdata);
+    if (vm == nullptr)
+        return;
+    if (vm->drain_scan(LL)) {
+        lua_rawcheckstack(LL, 2);
+        vm->raise_overflow(LL);
+    }
+}
+
+void LuauVM::set_instruction_cost(int64_t instructions_per_unit) {
+    instruction_cost = instructions_per_unit > 0 ? instructions_per_unit : 0;
+}
+
+int64_t LuauVM::get_instruction_cost() {
+    return instruction_cost;
+}
+
+void LuauVM::set_scan_cost(int64_t bytes_per_unit) {
+    scan_cost = bytes_per_unit > 0 ? bytes_per_unit : 0;
+    scan_debt = 0;
+    refresh_scan_allowance();
+}
+
+int64_t LuauVM::get_scan_cost() {
+    return scan_cost;
 }
 
 // --- Teto de heap e custo de alocacao (ColonyLUA) ----------------------------
@@ -366,25 +475,26 @@ bool LuauVM::may_grow(size_t osize, size_t nsize) {
     return memory_used - osize + nsize <= memory_limit;
 }
 
-// Sizes of the pages Luau's allocator (VM/src/lmem.cpp kSmallPageSize and
-// kLargePageSize) takes to hold objects of up to 1 KB. A page holds objects of
-// many later allocations, and whether a call needs a new page depends on what
-// the GC freed before: charging pages would add noise to the cost, not
-// precision. Small objects are bounded per safepoint; big ones are charged.
-static const size_t LUAU_SMALL_PAGE_SIZE = 16 * 1024 - 24;
-static const size_t LUAU_LARGE_PAGE_SIZE = 32 * 1024 - 24;
-
+// Real bytes held (pages included), for the heap cap.
 void LuauVM::account_resize(size_t osize, size_t nsize) {
     memory_used = memory_used - osize + nsize;
-    bool page = osize == 0 && (nsize == LUAU_SMALL_PAGE_SIZE || nsize == LUAU_LARGE_PAGE_SIZE);
-    if (allocation_cost > 0 && nsize > osize && !page) {
-        allocation_debt += (int64_t)(nsize - osize);
-        if (allocation_debt >= allocation_cost) {
-            // O erro de estouro sai no proximo safepoint (o vigia levanta
-            // enquanto instructions_left < 0); aqui nao se pode levantar.
-            instructions_left -= allocation_debt / allocation_cost;
-            allocation_debt %= allocation_cost;
-        }
+}
+
+// Luau calls this after every allocation with the size it asked for (not the
+// allocator's pages), so the charge is the same in every run. An error cannot
+// be raised here: the overflow is raised at the next safepoint, and the lines
+// running now (the allocating ones) are recorded for get_overflow_line.
+void LuauVM::on_allocate(lua_State *LL, size_t osize, size_t nsize) {
+    if (nsize <= osize)
+        return;
+    LuauVM *vm = static_cast<LuauVM *>(lua_callbacks(LL)->userdata);
+    if (vm == nullptr || vm->allocation_cost <= 0)
+        return;
+    vm->allocation_debt += (int64_t)(nsize - osize);
+    if (vm->allocation_debt >= vm->allocation_cost) {
+        int64_t units = vm->allocation_debt / vm->allocation_cost;
+        vm->allocation_debt %= vm->allocation_cost;
+        vm->charge_deferred(units, LL);
     }
 }
 
@@ -406,12 +516,22 @@ void LuauVM::record_overflow_trace(lua_State *LL) {
 // (sem estouro desde a última (re)definição do orçamento, ou chunk ausente).
 int64_t LuauVM::get_overflow_line(const String &chunkname) {
     const CharString alvo_utf8 = chunkname.utf8();
+    if (deferred_mark >= 0) {
+        int64_t line = gdluau::ring_line(positions, deferred_mark, alvo_utf8.get_data());
+        if (line > 0)
+            return line;
+    }
     const std::string alvo(alvo_utf8.get_data());
     for (const auto &frame : overflow_trace) {
         if (frame.first == alvo)
             return frame.second;
     }
     return -1;
+}
+
+int64_t LuauVM::get_fault_line(const String &chunkname) {
+    const CharString alvo_utf8 = chunkname.utf8();
+    return gdluau::ring_line(positions, positions.count, alvo_utf8.get_data());
 }
 
 // Linha em execução no chunk do jogador (source == chunkname), para o

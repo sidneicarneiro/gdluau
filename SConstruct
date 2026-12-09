@@ -87,7 +87,9 @@ luau_include_paths = [os.path.join("luau", x, "include") for x in luau_paths]
 luau_source_paths = [os.path.join("luau", x, "src") for x in luau_paths]
 
 lua_cpp_paths = luau_include_paths + luau_source_paths
-cpp_paths = [Dir("src").abspath, Dir("#").abspath] + luau_include_paths
+# luau/VM/src: src/classes/luau_metering.cpp reads VM internals (call frames,
+# bytecode); luau_patch: the metering hooks.
+cpp_paths = [Dir("src").abspath, Dir("#").abspath, Dir("luau_patch").abspath, Dir("luau/VM/src").abspath] + luau_include_paths
 
 lua_env.AppendUnique(CPPPATH=lua_cpp_paths, delete_existing=True)
 module_env.Append(CPPPATH=cpp_paths)
@@ -96,6 +98,17 @@ lua_sources = []
 for path in luau_source_paths:
     lua_sources.extend(Glob(path + "/*.cpp"))
     lua_sources.extend(Glob(path + "/*.c"))
+
+# GDLuau: luau_patch/ holds patched copies of Luau VM files (string work
+# metered, see luau_patch/gdluau_hooks.h). Each replaces the original.
+patched_luau_files = {
+    "lvmutils.cpp": "luau_patch/lvmutils.cpp",
+    "lstring.cpp": "luau_patch/lstring.cpp",
+    "lstrlib.cpp": "luau_patch/lstrlib.cpp",
+}
+lua_sources = [s for s in lua_sources if not (s.dir.path.endswith(os.path.join("VM", "src")) and s.name in patched_luau_files)]
+lua_sources.extend(File(f) for f in patched_luau_files.values())
+lua_env.AppendUnique(CPPPATH=[Dir("luau_patch").abspath])
 
 luau_library_name = "gdluau{}{}".format(env["suffix"], env["LIBSUFFIX"])
 luau_library = lua_env.StaticLibrary("bin/{}".format(luau_library_name), source=lua_sources)
