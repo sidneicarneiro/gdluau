@@ -34,6 +34,14 @@ private:
     static const int OVERFLOW_TRACE_DEPTH = 64;
     std::vector<std::pair<std::string, int64_t>> overflow_trace;
     void record_overflow_trace(lua_State *LL);
+    bool overflow_recorded = false;
+
+    // Teto de heap e custo de alocacao (ColonyLUA). Contabilizados no alocador.
+    size_t memory_used = 0;          // bytes alocados agora por esta VM
+    size_t memory_limit = 0;         // 0 = sem teto
+    int memory_limit_suspended = 0;  // > 0: teto suspenso (callbacks GDScript)
+    int64_t allocation_cost = 0;     // bytes por unidade do orcamento; 0 = gratis
+    int64_t allocation_debt = 0;     // bytes alocados ainda nao cobrados
 
     // Durante callbacks vindos de corrotinas, os métodos operam na pilha
     // da corrotina (o trampolim em utils.cpp registra o estado ativo).
@@ -70,6 +78,23 @@ public:
     int64_t get_overflow_line(const String &chunkname);
 
     static void watchdog_interrupt(lua_State *LL, int gc);
+
+    // Teto de heap: uma alocacao que passaria de `bytes` falha e vira o erro
+    // Lua "not enough memory" (nunca um abort). 0 = sem teto.
+    void set_memory_limit(int64_t bytes);
+    int64_t get_memory_limit();
+    // Bytes alocados agora por esta VM.
+    int64_t get_memory_used();
+    // Cada `bytes_per_unit` bytes alocados gastam 1 unidade do orcamento de
+    // instrucoes (o erro de estouro sai no proximo safepoint). 0 = gratis.
+    void set_allocation_cost(int64_t bytes_per_unit);
+    int64_t get_allocation_cost();
+    // Suspende/retoma o teto (aninhavel); usado enquanto o GDScript roda.
+    void suspend_memory_limit();
+    void resume_memory_limit();
+    // Chamados pelo alocador da VM.
+    bool may_grow(size_t osize, size_t nsize);
+    void account_resize(size_t osize, size_t nsize);
 
 
     // Bindings

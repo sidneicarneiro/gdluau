@@ -34,17 +34,27 @@ using namespace godot;
 
 
 // Source: https://github.com/Fumohouse/godot-luau-script
-// Based on the default implementation seen in the Lua 5.1 reference
-static void *lua_alloc(void *, void *ptr, size_t, size_t nsize) {
+// Based on the default implementation seen in the Lua 5.1 reference.
+// ColonyLUA: `ud` is the LuauVM, which counts the bytes, enforces the heap cap
+// (returning nullptr makes Luau raise "not enough memory") and charges the
+// allocation cost against the instruction budget.
+static void *lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
+    LuauVM *vm = static_cast<LuauVM *>(ud);
     if (nsize == 0) {
         // Lua assumes free(NULL) is ok. For Godot it is not.
-        if (ptr)
+        if (ptr) {
             memfree(ptr);
-
+            vm->account_resize(osize, 0);
+        }
         return nullptr;
     }
 
-    return memrealloc(ptr, nsize);
+    if (!vm->may_grow(ptr ? osize : 0, nsize))
+        return nullptr;
+    void *block = memrealloc(ptr, nsize);
+    if (block != nullptr)
+        vm->account_resize(ptr ? osize : 0, nsize);
+    return block;
 }
 
 static lua_CompileOptions luau_vm_compile_options = {
@@ -70,7 +80,7 @@ static lua_CompileOptions luau_vm_compile_options = {
 };
 
 LuauVM::LuauVM() {
-    L_principal = lua_newstate(lua_alloc, nullptr);
+    L_principal = lua_newstate(lua_alloc, this);
     lua_setnode(L_principal, this);
     create_metatables();
 }
@@ -91,6 +101,11 @@ void LuauVM::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_instructions_left"), &LuauVM::get_instructions_left);
     ClassDB::bind_method(D_METHOD("current_call_line", "chunkname"), &LuauVM::current_call_line);
     ClassDB::bind_method(D_METHOD("get_overflow_line", "chunkname"), &LuauVM::get_overflow_line);
+    ClassDB::bind_method(D_METHOD("set_memory_limit", "bytes"), &LuauVM::set_memory_limit);
+    ClassDB::bind_method(D_METHOD("get_memory_limit"), &LuauVM::get_memory_limit);
+    ClassDB::bind_method(D_METHOD("get_memory_used"), &LuauVM::get_memory_used);
+    ClassDB::bind_method(D_METHOD("set_allocation_cost", "bytes_per_unit"), &LuauVM::set_allocation_cost);
+    ClassDB::bind_method(D_METHOD("get_allocation_cost"), &LuauVM::get_allocation_cost);
 
     _bind_passthrough_methods();
 
@@ -163,7 +178,9 @@ static int godot_print(lua_State* estado) {
         if (i < nargs) s += '\t';
     }
 
+    node->suspend_memory_limit();
     node->emit_signal("stdout", s);
+    node->resume_memory_limit();
     node->limpar_estado_ativa();
     return 0;
 }
@@ -268,13 +285,17 @@ void LuauVM::install_watchdog() {
 void LuauVM::set_instruction_budget(int64_t budget) {
     instruction_budget = budget;
     instructions_left = budget;
+    allocation_debt = 0;
     overflow_trace.clear();
+    overflow_recorded = false;
     install_watchdog();
 }
 
 void LuauVM::reset_instruction_budget() {
     instructions_left = instruction_budget;
+    allocation_debt = 0;
     overflow_trace.clear();
+    overflow_recorded = false;
     install_watchdog();
 }
 
@@ -293,11 +314,78 @@ void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
         vm->instructions_left -= 1;
         if (vm->instructions_left >= 0)
             return;
-        // Primeiro estouro: guarda as linhas em execução antes do unwind.
+    }
+    if (!vm->overflow_recorded) {
+        // Primeiro estouro (por safepoint ou pelo custo de alocacao): guarda
+        // as linhas em execução antes do unwind.
+        vm->overflow_recorded = true;
         vm->record_overflow_trace(LL);
     }
     // Orçamento esgotado: levanta o erro neste e em todo safepoint seguinte.
     luaL_error(LL, "orcamento de instrucoes estourado (loop sem acao?)");
+}
+
+// --- Teto de heap e custo de alocacao (ColonyLUA) ----------------------------
+// O alocador da VM chama may_grow antes de crescer um bloco e account_resize
+// depois. Liberar ou encolher nunca falha. Um nullptr do alocador vira o erro
+// Lua "not enough memory", capturavel como qualquer erro.
+
+void LuauVM::set_memory_limit(int64_t bytes) {
+    memory_limit = bytes > 0 ? (size_t)bytes : 0;
+}
+
+int64_t LuauVM::get_memory_limit() {
+    return (int64_t)memory_limit;
+}
+
+int64_t LuauVM::get_memory_used() {
+    return (int64_t)memory_used;
+}
+
+void LuauVM::set_allocation_cost(int64_t bytes_per_unit) {
+    allocation_cost = bytes_per_unit > 0 ? bytes_per_unit : 0;
+    allocation_debt = 0;
+}
+
+int64_t LuauVM::get_allocation_cost() {
+    return allocation_cost;
+}
+
+void LuauVM::suspend_memory_limit() {
+    memory_limit_suspended++;
+}
+
+void LuauVM::resume_memory_limit() {
+    if (memory_limit_suspended > 0)
+        memory_limit_suspended--;
+}
+
+bool LuauVM::may_grow(size_t osize, size_t nsize) {
+    if (nsize <= osize || memory_limit == 0 || memory_limit_suspended > 0)
+        return true;
+    return memory_used - osize + nsize <= memory_limit;
+}
+
+// Sizes of the pages Luau's allocator (VM/src/lmem.cpp kSmallPageSize and
+// kLargePageSize) takes to hold objects of up to 1 KB. A page holds objects of
+// many later allocations, and whether a call needs a new page depends on what
+// the GC freed before: charging pages would add noise to the cost, not
+// precision. Small objects are bounded per safepoint; big ones are charged.
+static const size_t LUAU_SMALL_PAGE_SIZE = 16 * 1024 - 24;
+static const size_t LUAU_LARGE_PAGE_SIZE = 32 * 1024 - 24;
+
+void LuauVM::account_resize(size_t osize, size_t nsize) {
+    memory_used = memory_used - osize + nsize;
+    bool page = osize == 0 && (nsize == LUAU_SMALL_PAGE_SIZE || nsize == LUAU_LARGE_PAGE_SIZE);
+    if (allocation_cost > 0 && nsize > osize && !page) {
+        allocation_debt += (int64_t)(nsize - osize);
+        if (allocation_debt >= allocation_cost) {
+            // O erro de estouro sai no proximo safepoint (o vigia levanta
+            // enquanto instructions_left < 0); aqui nao se pode levantar.
+            instructions_left -= allocation_debt / allocation_cost;
+            allocation_debt %= allocation_cost;
+        }
+    }
 }
 
 // Pilha (chunk, linha) do estado que estourou, do topo para baixo. Lida depois
