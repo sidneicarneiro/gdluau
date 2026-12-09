@@ -25,6 +25,7 @@ thread_local int64_t gdluau_scan_pending = 0;
 thread_local int64_t gdluau_scan_allowance = INT64_MAX;
 thread_local bool gdluau_scan_exhausted = false;
 void (*gdluau_scan_hook)(lua_State* L) = nullptr;
+void (*gdluau_scan_note)(lua_State* L) = nullptr;
 
 // limit for table tag-method chains (to avoid loops)
 #define MAXTAGLOOP 100
@@ -498,7 +499,22 @@ void luaV_concat(lua_State* L, int total, int last)
 }
 
 template<TMS op>
+static void doarith_unmetered(lua_State* L, StkId ra, const TValue* rb, const TValue* rc);
+
+// GDLuau: luaV_tonumber cannot raise. When converting a string operand spent
+// the budget, the error is raised right here, where the frame's saved pc names
+// the arithmetic that spent it (not the start of the straight-line run).
+template<TMS op>
 void luaV_doarithimpl(lua_State* L, StkId ra, const TValue* rb, const TValue* rc)
+{
+    const bool spent_before = gdluau_scan_exhausted;
+    doarith_unmetered<op>(L, ra, rb, rc);
+    if (!spent_before && gdluau_scan_exhausted && gdluau_scan_hook)
+        gdluau_scan_hook(L);
+}
+
+template<TMS op>
+static void doarith_unmetered(lua_State* L, StkId ra, const TValue* rb, const TValue* rc)
 {
     TValue tempb, tempc;
     const TValue *b, *c;
@@ -696,12 +712,16 @@ void luaV_dolen(lua_State* L, StkId ra, const TValue* rb)
 
 LUAU_NOINLINE void luaV_prepareFORN(lua_State* L, StkId plimit, StkId pstep, StkId pinit)
 {
+    const bool spent_before = gdluau_scan_exhausted; // GDLuau
     if (!ttisnumber(pinit) && !luaV_tonumber(pinit, pinit))
         luaG_forerror(L, pinit, "initial value");
     if (!ttisnumber(plimit) && !luaV_tonumber(plimit, plimit))
         luaG_forerror(L, plimit, "limit");
     if (!ttisnumber(pstep) && !luaV_tonumber(pstep, pstep))
         luaG_forerror(L, pstep, "step");
+    // GDLuau: as in luaV_doarithimpl, the loop that spent the budget is named.
+    if (!spent_before && gdluau_scan_exhausted && gdluau_scan_hook)
+        gdluau_scan_hook(L);
 }
 
 // calls a C function f with no yielding support; optionally save one resulting value to the res register

@@ -43,6 +43,13 @@ private:
     int memory_limit_suspended = 0;  // > 0: teto suspenso (callbacks GDScript)
     int64_t allocation_cost = 0;     // bytes por unidade do orcamento; 0 = gratis
     int64_t allocation_debt = 0;     // bytes alocados ainda nao cobrados
+    // Growth allowed after the budget ran out, while the heap cap is on: the
+    // native call running at that moment cannot be stopped before it returns
+    // and would otherwise go on allocating up to the heap cap (one table.concat
+    // built 60 MB). Past this, allocations fail ("not enough memory"), which
+    // ends the call; the budget error is still the one reported.
+    static const size_t OVERFLOW_ALLOCATION_SLACK = 1u << 20;
+    size_t overflow_allocated = 0;   // growth since the budget ran out
 
     // Metering (ColonyLUA): straight-line runs and string work (see
     // luau_metering.h and luau_patch/gdluau_hooks.h).
@@ -108,6 +115,7 @@ public:
     static void watchdog_interrupt(lua_State *LL, int gc);
     static void on_allocate(lua_State *LL, size_t osize, size_t nsize);
     static void scan_hook(lua_State *LL);
+    static void scan_note(lua_State *LL);
 
     // A safepoint closing a straight-line run of n instructions costs
     // ceil(n / instructions_per_unit) units instead of 1, so code with no loop
@@ -115,8 +123,10 @@ public:
     void set_instruction_cost(int64_t instructions_per_unit);
     int64_t get_instruction_cost();
     // Each `bytes_per_unit` bytes of string work (ordering strings, parsing a
-    // string as a number) cost 1 unit; once the budget is spent the work is
-    // skipped and the script stops at its next safepoint. 0 = free.
+    // string as a number, pattern matching) or table slots walked (next,
+    // iteration, table.clear, table.maxn) cost 1 unit; once the budget is spent
+    // the work is skipped or stopped and the script stops at its next safepoint
+    // at the latest. 0 = free.
     void set_scan_cost(int64_t bytes_per_unit);
     int64_t get_scan_cost();
 

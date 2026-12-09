@@ -164,8 +164,12 @@ TString* luaS_newlstr(lua_State* L, const char* str, size_t l)
             // GDLuau: an existing string costs no allocation but was hashed and
             // compared in full: charge its length (a new one is charged as an
             // allocation). The work is done; going past the budget only stops
-            // the script at its next safepoint.
-            gdluau_scan_take(int64_t(l));
+            // the script at its next safepoint. When this string is what spent
+            // the budget, the hook notes the line running now (L is known
+            // here, unlike in luaV_tonumber), without raising.
+            const bool spent_before = gdluau_scan_exhausted;
+            if (!gdluau_scan_take(int64_t(l)) && !spent_before && gdluau_scan_note)
+                gdluau_scan_note(L);
             return el;
         }
     }

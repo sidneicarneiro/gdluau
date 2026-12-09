@@ -89,6 +89,7 @@ LuauVM::LuauVM() {
     cb->userdata = this;
     cb->onallocate = &LuauVM::on_allocate;
     gdluau_scan_hook = &LuauVM::scan_hook;
+    gdluau_scan_note = &LuauVM::scan_note;
     create_metatables();
 }
 
@@ -302,6 +303,7 @@ void LuauVM::set_instruction_budget(int64_t budget) {
 void LuauVM::reset_instruction_budget() {
     instructions_left = instruction_budget;
     allocation_debt = 0;
+    overflow_allocated = 0;
     scan_debt = 0;
     gdluau_scan_pending = 0;
     gdluau_scan_exhausted = false;
@@ -324,6 +326,10 @@ void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
     LuauVM *vm = static_cast<LuauVM *>(lua_callbacks(LL)->userdata);
     if (vm == nullptr)
         return;
+    // A safepoint after the budget ran out raises: the native call that may have
+    // used the allocation slack is over, and the error itself must allocate.
+    if (vm->instructions_left < 0)
+        vm->overflow_allocated = 0;
     lua_rawcheckstack(LL, 2); // espaço para a string de erro
     // String work since the last safepoint is charged first: when it spent the
     // budget, the error belongs to the code before this point (deferred_mark).
@@ -411,9 +417,18 @@ void LuauVM::scan_hook(lua_State *LL) {
     if (vm == nullptr)
         return;
     if (vm->drain_scan(LL)) {
+        vm->overflow_allocated = 0; // as in watchdog_interrupt: this raise ends the call
         lua_rawcheckstack(LL, 2);
         vm->raise_overflow(LL);
     }
+}
+
+// Interning a string spent the budget: charge it now and note the lines running
+// (the error is raised at the next safepoint; raising here is not safe).
+void LuauVM::scan_note(lua_State *LL) {
+    LuauVM *vm = static_cast<LuauVM *>(lua_callbacks(LL)->userdata);
+    if (vm != nullptr)
+        vm->drain_scan(LL);
 }
 
 void LuauVM::set_instruction_cost(int64_t instructions_per_unit) {
@@ -472,6 +487,12 @@ void LuauVM::resume_memory_limit() {
 bool LuauVM::may_grow(size_t osize, size_t nsize) {
     if (nsize <= osize || memory_limit == 0 || memory_limit_suspended > 0)
         return true;
+    if (instructions_left < 0) {
+        // The budget ran out inside a native call: see OVERFLOW_ALLOCATION_SLACK.
+        if (overflow_allocated + (nsize - osize) > OVERFLOW_ALLOCATION_SLACK)
+            return false;
+        overflow_allocated += nsize - osize;
+    }
     return memory_used - osize + nsize <= memory_limit;
 }
 

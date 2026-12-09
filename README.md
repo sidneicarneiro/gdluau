@@ -29,5 +29,16 @@ Compiling
 - [A test project is included in the repo](https://github.com/Manonox/GDLuau/tree/master/demo)
   (binaries are in `res://addons/gdluau/bin`)
 
+
+Patched Luau files
+------------------
+`luau_patch/` holds patched copies of Luau VM files (`lvmutils.cpp`,
+`lstring.cpp`, `lstrlib.cpp`, `ltable.cpp`, `ltablib.cpp`, `lvmexecute.cpp`)
+that meter native work against the instruction budget (see
+`luau_patch/gdluau_hooks.h`). `SConstruct` builds them in place of the
+originals. Each file names the Luau commit it was copied from (`367f9d83`) and
+marks its changes "GDLuau": when the `luau` submodule moves, copy the new
+originals and re-apply those changes.
+
 ---------------
 [![lua logo](https://luau-lang.org/assets/images/luau.png)](https://luau-lang.org)<br />

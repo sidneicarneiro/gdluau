@@ -7,6 +7,21 @@
 // string (an expansion, %b, a long class) with no other safepoint. Changes are
 // marked "GDLuau". SConstruct builds this file in place of the original; keep
 // it in sync when Luau is updated.
+//
+// GDLuau: how the matcher is metered. Every loop in it either calls match()
+// (whose interrupt is a safepoint costing one budget unit) or charges at least
+// one byte per iteration, before the work, so the whole work of one call is
+// proportional to what it is charged:
+//   * match(): one byte per pattern step (the `init:` loop, which every
+//     `goto init` comes back to: frontier, %b, back-references, `?`/`*`/`-`
+//     accepting an empty match, single items);
+//   * classend(): the bytes of the class it skips;
+//   * singlematch(): the class length per subject byte tested, also at the end
+//     of the subject (where it fails without reading);
+//   * the frontier: both class tests; %b: one byte, then one per byte scanned;
+//   * back-references: the capture length, at least one byte;
+//   * gsub: the replacement string per match (add_s walks it) and every byte a
+//     replacement copies (%0-%9, a function or table result).
 #include "lualib.h"
 
 #include "lstring.h"
@@ -221,7 +236,17 @@ static int capture_to_close(MatchState* ms)
     luaL_error(ms->L, "invalid pattern capture");
 }
 
+static const char* classend_scan(MatchState* ms, const char* p);
+
+// GDLuau: the bytes classend skips are charged.
 static const char* classend(MatchState* ms, const char* p)
+{
+    const char* ep = classend_scan(ms, p);
+    gdluau_scan_charge(ms->L, int64_t(ep - p));
+    return ep;
+}
+
+static const char* classend_scan(MatchState* ms, const char* p)
 {
     switch (*p++)
     {
@@ -325,13 +350,15 @@ static int matchbracketclass(int c, const char* p, const char* ec)
 
 static int singlematch(MatchState* ms, const char* s, const char* p, const char* ep)
 {
+    // GDLuau: one byte tested against a class costs the class's length, also at
+    // the end of the subject, where the test fails at once (a chain of `a?` or
+    // `a*` items on an empty subject is otherwise free).
+    gdluau_scan_charge(ms->L, int64_t(ep - p));
     if (s >= ms->src_end)
         return 0;
     else
     {
         int c = uchar(*s);
-        // GDLuau: one byte tested against a class costs the class's length.
-        gdluau_scan_charge(ms->L, int64_t(ep - p));
         switch (*p)
         {
         case '.':
@@ -350,6 +377,7 @@ static const char* matchbalance(MatchState* ms, const char* s, const char* p)
 {
     if (p >= ms->p_end - 1)
         luaL_error(ms->L, "malformed pattern (missing arguments to '%%b')");
+    gdluau_scan_charge(ms->L, 1); // GDLuau: the first test
     if (*s != *p)
         return NULL;
     else
@@ -431,7 +459,9 @@ static const char* match_capture(MatchState* ms, const char* s, int l)
     size_t len;
     l = check_capture(ms, l);
     len = ms->capture[l].len;
-    gdluau_scan_charge(ms->L, int64_t(len)); // GDLuau
+    // GDLuau: the bytes compared, at least one (an empty capture compares
+    // nothing but is still a step; a position capture has a negative length).
+    gdluau_scan_charge(ms->L, ms->capture[l].len > 0 ? int64_t(ms->capture[l].len) : 1);
     if ((size_t)(ms->src_end - s) >= len && memcmp(ms->capture[l].init, s, len) == 0)
         return s + len;
     else
@@ -455,6 +485,7 @@ static const char* match(MatchState* ms, const char* s, const char* p)
     }
 
 init: // using goto's to optimize tail recursion
+    gdluau_scan_charge(ms->L, 1); // GDLuau: one byte per pattern step
     if (p != ms->p_end)
     { // end of pattern?
         switch (*p)
@@ -501,6 +532,7 @@ init: // using goto's to optimize tail recursion
                 if (*p != '[')
                     luaL_error(ms->L, "missing '[' after '%%f' in pattern");
                 ep = classend(ms, p); // points to what is next
+                gdluau_scan_charge(ms->L, 2 * int64_t(ep - p)); // GDLuau: both class tests
                 previous = (s == ms->src_init) ? '\0' : *(s - 1);
                 if (!matchbracketclass(uchar(previous), p, ep - 1) && matchbracketclass(uchar(*s), p, ep - 1))
                 {
@@ -785,6 +817,9 @@ static void add_s(MatchState* ms, luaL_Strbuf* b, const char* s, const char* e)
     size_t l, i;
     const char* news = lua_tolstring(ms->L, 3, &l);
 
+    // GDLuau: the walk below reads the whole replacement for every match, even
+    // when it adds nothing (empty %0).
+    gdluau_scan_charge(ms->L, l > 0 ? int64_t(l) : 1);
     luaL_prepbuffsize(b, l);
 
     for (i = 0; i < l; i++)
@@ -801,10 +836,14 @@ static void add_s(MatchState* ms, luaL_Strbuf* b, const char* s, const char* e)
                 luaL_addchar(b, news[i]);
             }
             else if (news[i] == '0')
+            {
+                gdluau_scan_charge(ms->L, int64_t(e - s)); // GDLuau: bytes copied
                 luaL_addlstring(b, s, e - s);
+            }
             else
             {
                 push_onecapture(ms, news[i] - '1', s, e);
+                gdluau_scan_charge(ms->L, int64_t(lua_objlen(ms->L, -1))); // GDLuau: bytes copied
                 luaL_addvalue(b); // add capture to accumulated result
             }
         }
@@ -843,6 +882,7 @@ static void add_value(MatchState* ms, luaL_Strbuf* b, const char* s, const char*
     }
     else if (!lua_isstring(L, -1))
         luaL_error(L, "invalid replacement value (a %s)", luaL_typename(L, -1));
+    gdluau_scan_charge(L, int64_t(lua_objlen(L, -1))); // GDLuau: bytes copied
     luaL_addvalue(b); // add result to accumulator
 }
 
