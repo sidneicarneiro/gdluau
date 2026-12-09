@@ -105,6 +105,9 @@ patched_luau_files = {
     "lvmutils.cpp": "luau_patch/lvmutils.cpp",
     "lstring.cpp": "luau_patch/lstring.cpp",
     "lstrlib.cpp": "luau_patch/lstrlib.cpp",
+    "ltable.cpp": "luau_patch/ltable.cpp",
+    "ltablib.cpp": "luau_patch/ltablib.cpp",
+    "lvmexecute.cpp": "luau_patch/lvmexecute.cpp",
 }
 lua_sources = [s for s in lua_sources if not (s.dir.path.endswith(os.path.join("VM", "src")) and s.name in patched_luau_files)]
 lua_sources.extend(File(f) for f in patched_luau_files.values())
