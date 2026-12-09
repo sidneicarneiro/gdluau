@@ -6,6 +6,10 @@
 #include <lualib.h>
 #include <luacode.h>
 
+#include <string>
+#include <utility>
+#include <vector>
+
 #include <classes/luau_function.h>
 #include <utils.h>
 
@@ -26,6 +30,10 @@ private:
     int64_t instruction_budget = 0;
     int64_t instructions_left = 0;
     void install_watchdog();
+    // Pilha (chunk, linha) gravada no primeiro estouro do orçamento.
+    static const int OVERFLOW_TRACE_DEPTH = 64;
+    std::vector<std::pair<std::string, int64_t>> overflow_trace;
+    void record_overflow_trace(lua_State *LL);
 
     // Durante callbacks vindos de corrotinas, os métodos operam na pilha
     // da corrotina (o trampolim em utils.cpp registra o estado ativo).
@@ -58,6 +66,8 @@ public:
     void limpar_estado_ativa();
     // Linha em execução no chunk do jogador (para realce na UI).
     int64_t current_call_line(const String &chunkname);
+    // Linha do chunk em execução no último estouro do orçamento (-1 se nenhum).
+    int64_t get_overflow_line(const String &chunkname);
 
     static void watchdog_interrupt(lua_State *LL, int gc);
 

@@ -90,6 +90,7 @@ void LuauVM::_bind_methods() {
     ClassDB::bind_method(D_METHOD("reset_instruction_budget"), &LuauVM::reset_instruction_budget);
     ClassDB::bind_method(D_METHOD("get_instructions_left"), &LuauVM::get_instructions_left);
     ClassDB::bind_method(D_METHOD("current_call_line", "chunkname"), &LuauVM::current_call_line);
+    ClassDB::bind_method(D_METHOD("get_overflow_line", "chunkname"), &LuauVM::get_overflow_line);
 
     _bind_passthrough_methods();
 
@@ -254,8 +255,10 @@ void LuauVM::limpar_estado_ativa() {
 // loop, call/ret, gc). Cada disparo consome 1 unidade do orçamento; sem isso,
 // um "while true do end" no script do jogador travaria o motor.
 
-// O vigia remove o callback no estouro (para nao disparar de novo durante o
-// unwind do erro); por isso ele e reinstalado a cada (re)definicao do orcamento.
+// O vigia fica instalado depois do estouro: enquanto o orcamento estiver
+// esgotado, TODO safepoint levanta o erro de novo. Assim nenhum pcall, handler
+// de xpcall ou corrotina consegue capturar o estouro e continuar rodando sem
+// medicao. So set_instruction_budget/reset_instruction_budget liberam a VM.
 void LuauVM::install_watchdog() {
     lua_Callbacks *cb = lua_callbacks(L);
     cb->userdata = this;
@@ -265,11 +268,13 @@ void LuauVM::install_watchdog() {
 void LuauVM::set_instruction_budget(int64_t budget) {
     instruction_budget = budget;
     instructions_left = budget;
+    overflow_trace.clear();
     install_watchdog();
 }
 
 void LuauVM::reset_instruction_budget() {
     instructions_left = instruction_budget;
+    overflow_trace.clear();
     install_watchdog();
 }
 
@@ -280,16 +285,45 @@ int64_t LuauVM::get_instructions_left() {
 void LuauVM::watchdog_interrupt(lua_State *LL, int gc) {
     if (gc >= 0)
         return; // passo do coletor de lixo, não é safepoint de código
+    lua_rawcheckstack(LL, 2); // espaço para lua_getnode e a string de erro
     LuauVM *vm = lua_getnode(LL);
     if (vm == nullptr)
         return;
-    vm->instructions_left -= 1;
-    if (vm->instructions_left >= 0)
-        return;
-    // Orçamento estourado: aborta como o REPL do Luau faz no Ctrl-C.
-    lua_callbacks(LL)->interrupt = nullptr;
-    lua_rawcheckstack(LL, 1); // reserva espaço para a string de erro
+    if (vm->instructions_left >= 0) {
+        vm->instructions_left -= 1;
+        if (vm->instructions_left >= 0)
+            return;
+        // Primeiro estouro: guarda as linhas em execução antes do unwind.
+        vm->record_overflow_trace(LL);
+    }
+    // Orçamento esgotado: levanta o erro neste e em todo safepoint seguinte.
     luaL_error(LL, "orcamento de instrucoes estourado (loop sem acao?)");
+}
+
+// Pilha (chunk, linha) do estado que estourou, do topo para baixo. Lida depois
+// por get_overflow_line, quando a pilha Lua já foi desfeita.
+void LuauVM::record_overflow_trace(lua_State *LL) {
+    overflow_trace.clear();
+    lua_Debug ar;
+    for (int lvl = 0; lvl < OVERFLOW_TRACE_DEPTH; lvl++) {
+        memset(&ar, 0, sizeof(ar));
+        if (lua_getinfo(LL, lvl, "sl", &ar) == 0)
+            break;
+        if (ar.currentline > 0 && ar.source != nullptr)
+            overflow_trace.push_back(std::make_pair(std::string(ar.source), (int64_t)ar.currentline));
+    }
+}
+
+// Linha do chunk `chunkname` que rodava no último estouro do orçamento, ou -1
+// (sem estouro desde a última (re)definição do orçamento, ou chunk ausente).
+int64_t LuauVM::get_overflow_line(const String &chunkname) {
+    const CharString alvo_utf8 = chunkname.utf8();
+    const std::string alvo(alvo_utf8.get_data());
+    for (const auto &frame : overflow_trace) {
+        if (frame.first == alvo)
+            return frame.second;
+    }
+    return -1;
 }
 
 // Linha em execução no chunk do jogador (source == chunkname), para o
