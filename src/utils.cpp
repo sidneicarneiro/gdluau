@@ -228,7 +228,10 @@ int lua_pushcallable_method(lua_State *L) {
 
     godot::Array args;
     godot::LuauVM *node = lua_getnode(L);
-    if (p_callable->get_argument_count() - p_callable->get_bound_arguments_count() > 0) {
+    // get_argument_count() de um Callable com bind() ja desconta os argumentos
+    // fixados: subtrair get_bound_arguments_count() de novo escondia o node de
+    // callables com dois ou mais binds.
+    if (p_callable->get_argument_count() > 0) {
         args.push_back(node);
     }
 
